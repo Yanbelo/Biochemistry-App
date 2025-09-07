@@ -1,21 +1,16 @@
-# ChatGPT-Assisted Biochemistry App (Streamlit, single-file)
-# Run locally:   streamlit run app.py
-# Run in Colab:  use the "launcher" cell below after writing this file.
-
 import os
 from dataclasses import dataclass
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple
 import streamlit as st
 import numpy as np
 import pandas as pd
-import sympy as sp
 import matplotlib.pyplot as plt
 
 # ----------------------------
 # Config & global settings
 # ----------------------------
 st.set_page_config(page_title="Biochemistry Tutor", layout="wide")
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ----------------------------
 # Deterministic core (math)
@@ -25,30 +20,28 @@ class KineticsParams:
     Vmax: float   # rate units
     Km: float     # concentration units
 
-
 def mm_rate(params: KineticsParams, S: float) -> float:
     """Michaelis–Menten: v = Vmax*S / (Km + S)"""
     Vmax, Km = params.Vmax, params.Km
     denom = Km + S
     return (Vmax * S) / denom if denom != 0 else np.nan
 
-
 def inhibition_rate(params: KineticsParams, S: float, inhibitor: str,
                     I: float, Ki: float) -> float:
     """
     Competitive:      v = Vmax*S / (alpha*Km + S)
     Noncompetitive:   v = (Vmax/alpha) * S / (Km + S)
-    Uncompetitive:    v = (Vmax/alpha_p) * S / (Km/alpha_p + S)
-    where alpha = 1 + I/Ki  (and alpha_p is used for uncompetitive)
+    Uncompetitive:    v = (Vmax/alpha) * S / (Km/alpha + S)
+    where alpha = 1 + I/Ki
     """
     Vmax, Km = params.Vmax, params.Km
+    if inhibitor == "None":
+        return mm_rate(params, S)
     if Ki <= 0:
         return mm_rate(params, S)  # guard
     alpha = 1.0 + (I / Ki)
 
-    if inhibitor == "None":
-        return mm_rate(params, S)
-    elif inhibitor == "Competitive":
+    if inhibitor == "Competitive":
         denom = alpha * Km + S
         return (Vmax * S) / denom if denom != 0 else np.nan
     elif inhibitor == "Noncompetitive (pure)":
@@ -56,39 +49,32 @@ def inhibition_rate(params: KineticsParams, S: float, inhibitor: str,
         denom = Km + S
         return (Vmax_eff * S) / denom if denom != 0 else np.nan
     elif inhibitor == "Uncompetitive":
-        alpha_p = alpha
-        Vmax_eff = Vmax / alpha_p
-        Km_eff = Km / alpha_p
+        Vmax_eff = Vmax / alpha
+        Km_eff = Km / alpha
         denom = Km_eff + S
         return (Vmax_eff * S) / denom if denom != 0 else np.nan
     else:
         return mm_rate(params, S)
 
-
 def generate_curve(params: KineticsParams,
                    S_max: float,
-                   n: int = 200,
+                   n: int = 300,
                    inhibitor: str = "None",
                    I: float = 0.0,
                    Ki: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     S_vals = np.linspace(0, S_max, n)
-    v_vals = np.array([
-        inhibition_rate(params, s, inhibitor, I, Ki) for s in S_vals
-    ], dtype=float)
+    v_vals = np.array([inhibition_rate(params, s, inhibitor, I, Ki) for s in S_vals], dtype=float)
     return S_vals, v_vals
-
 
 def lineweaver_burk(S: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Return (1/S, 1/v) for S>0 and v>0."""
     mask = (S > 0) & (v > 0)
     return 1.0 / S[mask], 1.0 / v[mask]
 
-
 def eadie_hofstee(S: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Return (v/[S], v) for S>0."""
     mask = (S > 0)
     return v[mask] / S[mask], v[mask]
-
 
 # ----------------------------
 # Knowledge pack (embedded)
@@ -107,56 +93,56 @@ KNOWLEDGE_PACK: List[Dict[str, str]] = [
 ]
 
 # ----------------------------
-# Optional LLM helper
+# Optional LLM helper (safe fallback if not configured)
 # ----------------------------
-def llm_answer(system_prompt: str, user_prompt: str) -> str:
+def llm_hint(user_prompt: str) -> str:
     """
     Tries to use OpenAI's Python client if OPENAI_API_KEY is set.
-    Returns a graceful placeholder if not configured.
+    Falls back to a deterministic, keyword-based hint generator.
     """
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
-
     if not api_key:
-        # Offline / teaching-safe fallback: mine the knowledge pack for keywords
-        return _fallback_hint(user_prompt)
+        return _offline_hint(user_prompt)
 
     try:
         from openai import OpenAI
         client = OpenAI(api_key=api_key)
+        system = (
+            "You are a biochemistry TA. Provide hints only (no final numeric answers). "
+            "Prefer equations in LaTeX and keep ≤150 words."
+        )
+        facts = "\n".join(f"- {row['content']}" for row in KNOWLEDGE_PACK)
+        user = f"[CONTEXT]\nLearner question:\n{user_prompt}\n\nRelevant facts:\n{facts}"
         resp = client.chat.completions.create(
             model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": user}],
             temperature=0.2,
             max_tokens=250,
         )
         return resp.choices[0].message.content.strip()
     except Exception as e:
-        return f"[LLM not available: {e}]\n\n" + _fallback_hint(user_prompt)
+        return f"_OpenAI not available ({e}). Using offline hints._\n\n" + _offline_hint(user_prompt)
 
-
-def _fallback_hint(user_prompt: str) -> str:
-    """Very small heuristic: echo relevant facts and nudge to the built-in tools."""
-    text = user_prompt.lower()
+def _offline_hint(user_prompt: str) -> str:
+    text = (user_prompt or "").lower()
     relevant = []
     for row in KNOWLEDGE_PACK:
         c = row["content"]
-        if any(k in text for k in ["km", "vmax", "michaelis", "rate", "enzyme"]):
+        if any(k in text for k in ["km", "vmax", "michaelis", "rate", "enzyme", "inhibit"]):
             if row["topic"] == "EnzymeKinetics":
                 relevant.append(c)
-        if any(k in text for k in ["glycolysis", "pfk", "atp", "nad", "pyruvate"]):
+        if any(k in text for k in ["glycolysis", "pfk", "atp", "nad", "pyruvate", "lactate"]):
             if row["topic"] == "Glycolysis":
                 relevant.append(c)
-    relevant = list(dict.fromkeys(relevant))[:4]  # deduplicate & cap
-    bullets = "\n".join(f"- {r}" for r in relevant) or "- Use the simulator to identify parameters, then apply v = (Vmax·[S])/(Km+[S])."
+    relevant = list(dict.fromkeys(relevant))[:4]
+    bullets = "\n".join(f"- {r}" for r in relevant) or "- Use the simulator and v = (Vmax·[S])/(Km+[S])."
     return (
         "Here are a couple of hints (no final answers):\n"
         f"{bullets}\n\n"
-        "• If your question is numeric, open the **Enzyme kinetics** module, set Vmax, Km, [S], and read the rate.\n"
-        "• Remember: at [S] = Km, v = 1/2 Vmax; as [S] increases well above Km, v → Vmax."
+        "• At [S] = Km, v = 1/2·Vmax; as [S] ≫ Km, v → Vmax.\n"
+        "• Try the **Enzyme kinetics** module with your parameters."
     )
 
 # ----------------------------
@@ -169,7 +155,6 @@ def plot_mm(S_vals: np.ndarray, v_vals: np.ndarray, title="Michaelis–Menten"):
     ax.set_ylabel("v (rate)")
     ax.set_title(title)
     st.pyplot(fig)
-
 
 def plot_xy(x: np.ndarray, y: np.ndarray, xlab: str, ylab: str, title: str):
     fig, ax = plt.subplots()
@@ -206,8 +191,8 @@ if module == "Enzyme kinetics":
 
         inhibitor = st.selectbox("Inhibitor model",
                                  ["None", "Competitive", "Noncompetitive (pure)", "Uncompetitive"])
-        Ki = 1.0
         I = 0.0
+        Ki = 10.0
         if inhibitor != "None":
             I = st.number_input("[I] (inhibitor concentration)", min_value=0.0, value=5.0, step=0.5)
             Ki = st.number_input("Ki (inhibition constant)", min_value=0.0001, value=10.0, step=0.5)
@@ -223,13 +208,15 @@ if module == "Enzyme kinetics":
 
     with colR:
         st.subheader("Curves & transforms")
-        S_vals, v_vals = generate_curve(params, Smax, n=300,
-                                        inhibitor=inhibitor, I=I, Ki=Ki)
+        S_vals, v_vals = generate_curve(params, Smax, n=300, inhibitor=inhibitor, I=I, Ki=Ki)
         show_baseline = st.checkbox("Overlay uninhibited baseline", value=True)
+
+        # Michaelis–Menten curve
         plot_mm(S_vals, v_vals, title="Michaelis–Menten curve")
 
+        # Overlay vs baseline
         if show_baseline and inhibitor != "None":
-            S0, v0 = generate_curve(params, Smax, n=300)
+            S0, v0 = generate_curve(params, Smax, n=300, inhibitor="None", I=0, Ki=1)
             fig, ax = plt.subplots()
             ax.plot(S_vals, v_vals, label=inhibitor, linewidth=2)
             ax.plot(S0, v0, label="No inhibitor", linestyle="--")
@@ -239,7 +226,7 @@ if module == "Enzyme kinetics":
             ax.legend()
             st.pyplot(fig)
 
-        # Transforms
+        # Linear transforms
         st.markdown("**Linear transforms** (diagnostic)")
         c1, c2 = st.columns(2)
         with c1:
@@ -257,9 +244,8 @@ if module == "Enzyme kinetics":
 
     st.divider()
     st.markdown(
-        "💡 **Concept checks**: At [S] = Km, v should be ~½·Vmax. For competitive inhibition, "
-        "Km increases (apparent), Vmax unchanged; for pure noncompetitive, Vmax decreases, Km unchanged; "
-        "for uncompetitive, both Vmax and Km decrease by the same factor."
+        "💡 **Concept checks**: At [S] = Km, v ≈ ½·Vmax. Competitive: Km↑, Vmax same. "
+        "Pure noncompetitive: Vmax↓, Km same. Uncompetitive: Vmax↓ & Km↓ by same factor."
     )
 
 # ----------------------------
@@ -301,90 +287,38 @@ elif module == "Glycolysis explorer":
 # ----------------------------
 elif module == "Practice & hints":
     st.title("Practice & Hints (LLM-assisted, no final answers)")
-
     st.markdown(
-        "Paste a problem or concept you’re stuck on. The assistant will give **concise hints** "
-        "and point you to the deterministic tools; it will not provide final graded answers."
+        "Paste a problem or concept you’re stuck on. The assistant gives **concise hints** "
+        "and points you to the deterministic tools; it will not provide final graded answers."
     )
+
     q = st.text_area("Your question", placeholder="E.g., With Vmax=80 and Km=5 mM, what is v at [S]=10 mM?")
+    colA, colB = st.columns(2)
+    with colA:
+        api_present = bool(os.getenv("OPENAI_API_KEY", "").strip())
+        st.caption(f"OPENAI_API_KEY detected: {'✅' if api_present else '❌'}")
+    with colB:
+        st.caption(f"Model: {os.getenv('OPENAI_MODEL', 'gpt-4o-mini')}")
+
     if st.button("Get hint"):
-        system = (
-            "You are a biochemistry TA. Provide hints only (no final numeric answers). "
-            "Prefer equations in LaTeX. When unsure, suggest checking with the simulator."
-        )
-        facts = "\n".join(f"- {row['content']}" for row in KNOWLEDGE_PACK)
-        user = f"[CONTEXT]\nLearner question:\n{q}\n\nRelevant facts:\n{facts}\n\nTASK: 2–3 hints, ≤150 words."
-        out = llm_answer(system, user)
-        st.markdown(out)
+        if not q.strip():
+            st.warning("Please paste a question first.")
+        else:
+            st.markdown(llm_hint(q))
 
-    with st.expander("How to enable LLM hints (optional)"):
+    with st.expander("Enable OpenAI hints (optional)"):
         st.write(
-            "Set an environment variable `OPENAI_API_KEY` and (optionally) `OPENAI_MODEL` "
-            "(defaults to `gpt-4o-mini`). In Colab, run:\n\n"
-            "```python\nimport os\nos.environ['OPENAI_API_KEY'] = 'sk-...'\n# os.environ['OPENAI_MODEL'] = 'gpt-4o-mini'\n```\n"
-            "If not configured, a simple offline hint generator is used."
+            "Set environment variables **before launching** Streamlit:\n"
+            "```python\nimport os\nos.environ['OPENAI_API_KEY'] = 'sk-...'\n# os.environ['OPENAI_MODEL'] = 'gpt-4o-mini'\n```"
         )
 
-# ============================== Knowledge Pack ===============================
-
-FACTS: List[str] = [
-    "Michaelis–Menten (initial rate): v = Vmax·[S] / (Km + [S]).",
-    "At [S] = Km, v = 1/2 · Vmax.",
-    "Competitive inhibition: apparent Km increases (alpha·Km); Vmax unchanged.",
-    "Pure noncompetitive: Vmax decreases (Vmax/alpha); Km unchanged.",
-    "Uncompetitive: both Vmax and Km decrease by 1/alpha.",
-    "Eadie–Hofstee: plot v vs v/[S]; Lineweaver–Burk: plot 1/v vs 1/[S].",
-]
-
-KNOWLEDGE_PACK = [
-    {
-        "id": "MM.basic",
-        "title": "Michaelis–Menten (initial rate)",
-        "latex": r"v=\frac{V_{\max}[S]}{K_m+[S]}",
-        "note": "Single-substrate; steady-state; Km>0, [S]≥0; no product inhibition.",
-        "source": "Textbook Ch. 6",
-    },
-    {
-        "id": "Inh.comp",
-        "title": "Competitive inhibition",
-        "latex": r"v=\frac{V_{\max}[S]}{\alpha K_m+[S]},\ \alpha=1+\frac{[I]}{K_i}",
-        "note": "Apparent Km increases; Vmax unchanged.",
-        "source": "Enzyme kinetics primer",
-    },
-    {
-        "id": "Inh.pnc",
-        "title": "Pure noncompetitive inhibition",
-        "latex": r"V_{\max}^{eff}=V_{\max}/\alpha;\ v=\frac{V_{\max}^{eff}[S]}{K_m+[S]}",
-        "note": "Vmax decreases; Km unchanged.",
-        "source": "Enzyme kinetics primer",
-    },
-    {
-        "id": "Inh.uncomp",
-        "title": "Uncompetitive inhibition",
-        "latex": r"V_{\max}^{eff}=V_{\max}/\alpha,\ K_m^{eff}=K_m/\alpha;\ v=\frac{V_{\max}^{eff}[S]}{K_m^{eff}+[S]}",
-        "note": "Both Vmax and Km decrease by 1/α.",
-        "source": "Enzyme kinetics primer",
-    },
-    {
-        "id": "Transforms",
-        "title": "Linearizations",
-        "latex": r"\text{LB: }(1/[S],1/v);\ \text{EH: }(v/[S],v)",
-        "note": "Domains: LB requires [S]>0 and v>0; EH requires [S]>0.",
-        "source": "Methods appendix",
-    },
-]
-
-SYSTEM_PROMPT = """You are a concise biochemistry tutor.
-Scope: give brief, equation-aware hints (≤ 180 words). Do NOT compute final numeric answers.
-If uncertain, say you do not know and suggest using the on-page calculators.
-Use only the provided facts; do not introduce new formulas or claims."""
 # ----------------------------
 # Module: About
 # ----------------------------
 else:
     st.title("About this app")
     st.write(
-        "This teaching app demonstrates a **methods** workflow for building dependable, LLM-assisted "
+        "This teaching app demonstrates a workflow for building dependable, LLM-assisted "
         "biochemistry tools: keep math and grading **deterministic**, and use an LLM only for narrative hints."
     )
     st.markdown(
@@ -392,7 +326,7 @@ else:
         "- Glycolysis step ledger (payoff & control points)\n"
         "- Practice panel with guard-railed hints"
     )
-    st.caption("Built with Streamlit • NumPy/SymPy/Matplotlib • Optional OpenAI client")
+    st.caption("Built with Streamlit • NumPy • Matplotlib • Optional OpenAI client")
     st.code("v = (Vmax * [S]) / (Km + [S])", language="text")
     st.markdown("---")
     st.text(f"Version {APP_VERSION}")
