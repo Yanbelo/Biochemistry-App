@@ -1,0 +1,6 @@
+streamlit==1.37.1
+numpy
+pandas
+sympy
+matplotlib
+openai>=1.0.0
